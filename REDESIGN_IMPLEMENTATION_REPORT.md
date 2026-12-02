@@ -17,7 +17,7 @@ The repository README identifies `codehands-desktop` as the application that con
 - Legacy daemon WebSocket connection at `/ws` in `src/server.ts`.
 - Versioned sync push and cursor-based sync pull for `project`, `session`, `event`, `memory`, and `preference` records in `src/sync.ts`.
 - Data-size and secret/path filtering for synced records in `src/guard.ts`.
-- Postgres schema for users, devices, sessions, events, commands, and synced records in `db/schema.sql`.
+- Postgres schema for users, devices, sessions, events, commands, and synced records in `db/migrations/` (numbered files applied by `pnpm migrate`).
 
 ### Existing verification
 

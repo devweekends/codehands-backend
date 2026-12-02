@@ -1,0 +1,27 @@
+# Local Postgres for development and for `pnpm test:db`.
+#   docker compose up -d        start it
+#   docker compose down -v      throw it away, data included, and start over
+# The credentials below are for this laptop only. Never reuse them anywhere else.
+# Host port is 5434, not 5432, so it does not clash with a Postgres you already run.
+# Need another one? Set POSTGRES_PORT in your shell and use the same number in DATABASE_URL.
+services:
+  db:
+    image: postgres:16-alpine
+    container_name: codehands-db
+    environment:
+      POSTGRES_USER: codehands
+      POSTGRES_PASSWORD: codehands
+      POSTGRES_DB: codehands
+    ports:
+      - "${POSTGRES_PORT:-5434}:5432"
+    volumes:
+      - codehands-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U codehands -d codehands"]
+      interval: 2s
+      timeout: 3s
+      start_period: 30s
+      retries: 60
+
+volumes:
+  codehands-pgdata:
