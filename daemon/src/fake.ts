@@ -92,7 +92,7 @@ try {
       "select e.seq, e.type from events e where e.session_id like ? || '%' order by e.seq"
     ).all(arg));
   } else {
-    console.log("Usage: npm run fake -- run | show | events <id> | approve <id> | reject <id>");
+    console.log("Usage: pnpm run fake run | show | events <id> | approve <id> | reject <id>");
   }
 } catch (err) {
   console.error("Failed:", (err as Error).message);

@@ -68,6 +68,6 @@ try {
   }
 } catch (err) {
   console.error("Failed:", (err as Error).message);
-  console.error("If it says 'no such table', run: npm run db:migrate");
+  console.error("If it says 'no such table', run: pnpm run db:migrate");
   process.exit(1);
 }
