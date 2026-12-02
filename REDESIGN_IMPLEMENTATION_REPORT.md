@@ -56,5 +56,5 @@ Implement the redesign in `codehands-desktop`, preserving its existing authentic
 No production code was changed by this audit. Existing user modifications in the working tree were preserved. The backend test command remains the appropriate local validation for this repository:
 
 ```bash
-npm test
+pnpm test
 ```
