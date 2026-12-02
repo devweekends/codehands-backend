@@ -99,9 +99,12 @@ sequenceDiagram
 | --- | --- |
 | [src/server.ts](src/server.ts) | HTTP and WebSocket on one port. Keeps a map of connected daemons by device id |
 | [src/daemon.ts](src/daemon.ts) | Demo daemon. Connects, reconnects every 2 s after a drop, acks commands and plays a scripted task. Moving to `codehands-daemon` |
-| [src/migrate.ts](src/migrate.ts) | Applies `db/schema.sql` |
+| [src/migrate.ts](src/migrate.ts) | `pnpm migrate`. Applies the numbered files in `db/migrations/` to `DATABASE_URL` |
+| [src/migrations.ts](src/migrations.ts) | The migration runner, so the command and the tests share it. Skips files already in `schema_migrations` |
 | [src/testclient.ts](src/testclient.ts) | An earlier hand-test client with a hard-coded device id and token |
-| [db/schema.sql](db/schema.sql) | Five tables: `users`, `devices`, `sessions`, `events`, `commands` |
+| [db/migrations/](db/migrations) | `001_start.sql` … `004_synced_records.sql`. One file per schema change; never edit one that has shipped, add the next number |
+| [docker-compose.yml](docker-compose.yml) | Local Postgres 16 on port 5434 |
+| [test/real-db.test.ts](test/real-db.test.ts) | `pnpm test:db`. Migrations and the main routes on a real Postgres |
 | [bin/codehands.js](bin/codehands.js) | `codehands start` runs the daemon |
 
 ### HTTP
@@ -129,50 +132,38 @@ The demo daemon answers `start` with `task.started`, `step.plan`, `step.implemen
 
 ### Run it
 
-You need Node 22, pnpm 10 and a Postgres 13 or newer (for `gen_random_uuid()`), local or hosted. This repo uses pnpm only, so do not run `npm install`.
+You need Node 22, pnpm 10 and Docker (for the local database). This repo uses pnpm only, so do not run `npm install`.
 
 ```bash
 pnpm install
+cp .env.example .env        # PowerShell: Copy-Item .env.example .env
+docker compose up -d --wait # Postgres 16 on localhost:5434
+pnpm migrate                # builds the tables
+pnpm dev                    # API on http://localhost:3001
 ```
 
-Create `.env` in the repo root from `.env.example`. It is git-ignored. Put the rotated Neon connection string in `DATABASE_URL`; never commit or share the file.
+Then `http://localhost:3001/health` returns `{"ok":true,...}`. To start over with an empty database: `docker compose down -v`, then the same steps.
 
-```bash
-DATABASE_URL=postgresql://user:password@host/database?sslmode=require
-PORT=3000
-DEV_TOKEN=pick-a-long-random-string     # shared secret between server and daemon
+`.env` is git-ignored; `.env.example` explains every setting. To use a hosted database (Neon) instead of Docker, put its connection string in `DATABASE_URL`; never commit or share the file. A database made by the old `db/schema.sql` works too: `pnpm migrate` records the four files without changing existing data.
 
-# for the daemon
-SERVER_URL=ws://localhost:3000/ws
-DEVICE_ID=                              # filled in below
-```
+Migrations are the numbered files in `db/migrations/`. `schema_migrations` lists the ones a database has run, so `pnpm migrate` is safe to repeat. Change the tables by adding the next numbered file, never by editing an old one.
 
-Apply the current schema to the selected database/Neon branch before starting the API:
+To prove it all works on a real database (needs `docker compose up -d`), run `pnpm test:db`. It makes a throwaway database, migrates it, starts the real server and calls `/health`, sign-up, devices, sync push and pull, sessions and commands. `pnpm test` stays free of Docker.
 
-```bash
-pnpm run migrate
-```
+The port is 3001 because Langfuse uses 3000 on many laptops. For the desktop app, set `VITE_CLOUD_URL=http://localhost:3001` in the desktop repo's ignored `.env`, then restart Vite/Tauri. Check `/health` before signing in. The desktop app never connects directly to the database. Confirm the Neon project and branch with the team before running migrations against a shared database.
 
-Then start the API from this repository in its own terminal:
-
-```bash
-pnpm run dev
-```
-
-For the desktop app, set `VITE_CLOUD_URL=http://localhost:3000` in the desktop repo's ignored `.env`, then restart Vite/Tauri. Check `http://localhost:3000/health` before signing in; it must return `ok: true`. The local API connects to Postgres using `DATABASE_URL`; the desktop app never connects directly to Neon. Confirm the Neon project and branch with the team before running migrations against a shared database.
-
-The legacy daemon relay instructions below still use `DEV_TOKEN` and `DEVICE_ID`; those values are not needed for email/password desktop authentication.
+The legacy daemon relay instructions below still use `DEV_TOKEN` and `DEVICE_ID`; those values are not needed for email/password desktop authentication. Fill `DEVICE_ID` in `.env` for them.
 
 Send a command and watch both terminals:
 
 ```bash
-curl -s localhost:3000/health
-curl -s -X POST localhost:3000/commands \
+curl -s localhost:3001/health
+curl -s -X POST localhost:3001/commands \
   -H 'content-type: application/json' \
   -d '{"deviceId":"<DEVICE_ID>","type":"start"}'
 # → { "commandId": "…", "sessionId": "…", "delivered": true }
 
-curl -s -X POST localhost:3000/commands \
+curl -s -X POST localhost:3001/commands \
   -H 'content-type: application/json' \
   -d '{"deviceId":"<DEVICE_ID>","type":"approve","payload":{"sessionId":"<sessionId>"}}'
 ```
