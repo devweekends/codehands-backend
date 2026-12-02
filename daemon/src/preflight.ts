@@ -19,11 +19,12 @@ type ProviderResult = {
 
 // execa, not node:child_process: on Windows, npm installs a CLI as a .cmd file
 // (claude.cmd), and spawnSync cannot find that by the name "claude".
-function commandSucceeds(command: string, args: string[]): boolean {
+// Exported, with a timeout a test can shorten, so the tests need no 5 second wait.
+export function commandSucceeds(command: string, args: string[], timeoutMs = 5000): boolean {
   const result = execaSync(command, args, {
     reject: false, // a missing or failing CLI is an answer, not a crash
     stdin: "ignore",
-    timeout: 5000,
+    timeout: timeoutMs,
   });
 
   return !result.failed;
