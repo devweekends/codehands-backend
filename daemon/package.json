@@ -4,7 +4,7 @@
   "description": "",
   "main": "index.js",
   "scripts": {
-    "test": "echo \"Error: no test specified\" && exit 1",
+    "test": "node --import tsx --test test/watcher.test.ts test/crash-safety.test.ts test/budget-fallback.test.ts",
     "db:migrate": "tsx src/migrate-cli.ts",
     "db:tables": "tsx src/tables.ts",
     "codehands": "tsx src/cli.ts",

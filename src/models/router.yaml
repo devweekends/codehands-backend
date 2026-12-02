@@ -1,0 +1,48 @@
+version: "1.0.0"
+description: "CodeHands per-phase static routing with two-tier mapping and budget fallbacks"
+
+tiers:
+  strong:
+    models:
+      - claude-opus-5-5
+      - claude-sonnet-5-5
+  mid:
+    models:
+      - claude-sonnet-5-5
+      - claude-haiku-4-5
+  cheap:
+    models:
+      - claude-haiku-4-5
+
+phases:
+  analyze:
+    tier: cheap
+    primary: claude-haiku-4-5
+    backups: []
+  plan:
+    tier: strong
+    primary: claude-sonnet-5-5
+    backups:
+      - claude-haiku-4-5
+  implement:
+    tier: mid
+    primary: claude-opus-5-5
+    backups:
+      - claude-sonnet-5-5
+      - claude-haiku-4-5
+  test:
+    tier: cheap
+    primary: claude-haiku-4-5
+    backups: []
+  review:
+    tier: cheap
+    primary: claude-haiku-4-5
+    backups:
+      - claude-sonnet-5-5
+
+budget_fallbacks:
+  low_budget_threshold_usd: 0.15
+  downgrades:
+    strong: mid
+    mid: cheap
+    cheap: cheap
