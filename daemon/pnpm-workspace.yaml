@@ -2,3 +2,5 @@
 # parent's pnpm-workspace.yaml and puts the packages in the parent folder.
 packages:
   - "."
+allowBuilds:
+  esbuild: set this to true or false

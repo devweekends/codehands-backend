@@ -1,59 +1,96 @@
-﻿import { randomUUID } from "node:crypto";
+﻿
+
+import { randomUUID } from "node:crypto";
+import { resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import type { DatabaseSync } from "node:sqlite";
+
 import { dbPath, inTransaction, openDb } from "./db.js";
 import { acquireDaemonLock } from "./lock.js";
+
 import {
   canTransition,
   type SessionStatus,
 } from "../../../codehands-contracts/src/session.ts";
+
 import type {
   Runner,
   RunnerEvent,
 } from "../../../codehands-contracts/src/runner.ts";
+
 import {
   createFakeRunner,
   createRunner,
   type RecoverableRunner,
 } from "../../../codehands-agent/runner/src/index.ts";
+
 import {
   checkProvider,
   getActiveProviderLimit,
 } from "./preflight.js";
+
 import {
   decideRecovery,
   runnerSessionFolder,
   type RecoveryAction,
 } from "./recovery.js";
+
 import { buildStartOptions } from "./start-options.js";
 import { saveRunnerEvent } from "./runner-events.js";
 
-const db = openDb();
+import {
+  choose,
+  routeAllPhases,
+  ROUTER_PHASES,
+  type RouterPhase,
+} from "../../src/models/model-router.ts";
+
+import type { ModelPreferences } from "../../src/models/model-preferences.types.ts";
+
+import {
+  costOf,
+  type TokenUsage,
+} from "../../src/models/cost-ledger.ts";
+
+import { loadModelRegistry } from "../../src/models/model-registry.ts";
+import type { ModelRegistry } from "../../src/models/model.types.ts";
+import { calculateCacheSavings } from "../../src/models/cache.ts";
+
+export const DEFAULT_BUDGET_USD = 0.5;
+
 const NOW = "strftime('%Y-%m-%dT%H:%M:%fZ','now')";
 
-// CODEHANDS_FAKE=true selects the fake runner, otherwise the real one.
 const fakeMode = process.env.CODEHANDS_FAKE === "true";
-// Only the real runner saves its sessions, so only it can recover them.
+
+const db = openDb();
+
 const realRunner: RecoverableRunner | undefined = fakeMode
   ? undefined
-  : createRunner({ sessionRoot: runnerSessionFolder(dbPath()) });
-const runner: Runner = realRunner ?? createFakeRunner({ delayMs: 300 });
+  : createRunner({
+      sessionRoot: runnerSessionFolder(dbPath()),
+    });
+
+const runner: Runner =
+  realRunner ?? createFakeRunner({ delayMs: 300 });
 
 const activeRuns = new Set<string>();
 
 type Agent = "codex" | "claude-code";
 
-type Task = {
+export type Task = {
   id: string;
   project_id: string;
   agent: string;
   models: string;
 };
 
-type Session = {
+export type Session = {
   id: string;
   status: SessionStatus;
+  cost_usd: number;
 };
 
-type Command = {
+export type Command = {
   id: string;
   session_id: string | null;
   kind: string;
@@ -63,52 +100,46 @@ function isSupportedAgent(agent: string): agent is Agent {
   return agent === "codex" || agent === "claude-code";
 }
 
-function event(
+// --------------------------------------------------
+// Events and session transitions
+// --------------------------------------------------
+
+export function recordEvent(
+  database: DatabaseSync,
   sessionId: string,
   type: string,
-  payload: object = {}
+  payload: object = {},
 ): void {
-  const row = db.prepare(`
+  const row = database.prepare(`
     SELECT COALESCE(MAX(seq), 0) + 1 AS seq
     FROM events
     WHERE session_id = ?
   `).get(sessionId) as { seq: number };
 
-  db.prepare(`
+  database.prepare(`
     INSERT INTO events (session_id, seq, type, payload)
     VALUES (?, ?, ?, ?)
   `).run(
     sessionId,
     row.seq,
     type,
-    JSON.stringify(payload)
+    JSON.stringify(payload),
   );
 }
 
-function getSession(sessionId: string): Session | undefined {
-  return db.prepare(`
-    SELECT id, status
-    FROM sessions
-    WHERE id = ?
-  `).get(sessionId) as Session | undefined;
-}
-
-function transition(
+export function transitionSession(
+  database: DatabaseSync,
   sessionId: string,
   from: SessionStatus,
   to: SessionStatus,
-  reason: string | null = null
+  reason: string | null = null,
 ): void {
   if (!canTransition(from, to)) {
     throw new Error(`Illegal transition: ${from} -> ${to}`);
   }
 
-  // The new status and its history event are saved together, or not at
-  // all. A crash between two separate saves would leave them disagreeing.
-  // claimTasks() and recoverSessions() call this inside their own
-  // transaction. inTransaction() then uses a savepoint, so nesting is safe.
-  inTransaction(db, () => {
-    const result = db.prepare(`
+  inTransaction(database, () => {
+    const result = database.prepare(`
       UPDATE sessions
       SET status = ?,
           reason = ?,
@@ -119,11 +150,11 @@ function transition(
 
     if (result.changes !== 1) {
       throw new Error(
-        `Session status changed concurrently: ${sessionId}`
+        `Session status changed concurrently: ${sessionId}`,
       );
     }
 
-    event(sessionId, "session.status_changed", {
+    recordEvent(database, sessionId, "session.status_changed", {
       from,
       to,
       reason,
@@ -131,10 +162,35 @@ function transition(
   });
 }
 
+function event(
+  sessionId: string,
+  type: string,
+  payload: object = {},
+): void {
+  recordEvent(db, sessionId, type, payload);
+}
+
+function transition(
+  sessionId: string,
+  from: SessionStatus,
+  to: SessionStatus,
+  reason: string | null = null,
+): void {
+  transitionSession(db, sessionId, from, to, reason);
+}
+
+function getSession(sessionId: string): Session | undefined {
+  return db.prepare(`
+    SELECT id, status, cost_usd
+    FROM sessions
+    WHERE id = ?
+  `).get(sessionId) as Session | undefined;
+}
+
 function transitionIfAllowed(
   sessionId: string,
   to: SessionStatus,
-  reason: string | null = null
+  reason: string | null = null,
 ): boolean {
   const session = getSession(sessionId);
 
@@ -146,18 +202,313 @@ function transitionIfAllowed(
   return true;
 }
 
-// Contract v0.2.0 provider states -> states allowed by provider_status.
+// --------------------------------------------------
+// Cost ledger and budget enforcement
+// --------------------------------------------------
+
+export function checkAndEnforceSpendCap(
+  database: DatabaseSync,
+  sessionId: string,
+  budgetUsd: number = DEFAULT_BUDGET_USD,
+  phase: string = "implement",
+): boolean {
+  const session = database.prepare(`
+    SELECT id, status, cost_usd
+    FROM sessions
+    WHERE id = ?
+  `).get(sessionId) as Session | undefined;
+
+  if (!session) return false;
+
+  if (
+    session.cost_usd >= budgetUsd &&
+    session.status === "running"
+  ) {
+    const reason =
+      `budget $${budgetUsd.toFixed(2)} reached at ${phase}`;
+
+    transitionSession(
+      database,
+      session.id,
+      "running",
+      "stopped",
+      reason,
+    );
+
+    return true;
+  }
+
+  return false;
+}
+
+export function recordSessionCost(
+  database: DatabaseSync,
+  sessionId: string,
+  costAmount: number,
+  phase: string = "implement",
+  budgetUsd: number = DEFAULT_BUDGET_USD,
+  payload: object = {},
+): void {
+  inTransaction(database, () => {
+    database.prepare(`
+      UPDATE sessions
+      SET cost_usd = cost_usd + ?,
+          updated_at = ${NOW}
+      WHERE id = ?
+    `).run(costAmount, sessionId);
+
+    recordEvent(database, sessionId, "cost.recorded", {
+      phase,
+      costAmount,
+      ...payload,
+    });
+
+    checkAndEnforceSpendCap(
+      database,
+      sessionId,
+      budgetUsd,
+      phase,
+    );
+  });
+}
+
+export interface RecordModelCallCostOptions {
+  sessionId: string;
+  modelId: string;
+  phase?: string;
+  usage: TokenUsage;
+  registry?: ModelRegistry;
+  budgetUsd?: number;
+  reportedCostUsd?: number;
+  cacheHit?: boolean;
+}
+
+export async function recordModelCallCost(
+  database: DatabaseSync,
+  options: RecordModelCallCostOptions,
+): Promise<{
+  derivedCostUsd: number;
+  stopped: boolean;
+  cacheSavingsUsd: number;
+}> {
+  const {
+    sessionId,
+    modelId,
+    phase = "implement",
+    usage,
+    budgetUsd = DEFAULT_BUDGET_USD,
+    reportedCostUsd,
+    cacheHit = (usage.cacheRead ?? 0) > 0,
+  } = options;
+
+  const registry =
+    options.registry ?? await loadModelRegistry();
+
+  const derivedCostUsd = costOf(modelId, usage, registry);
+
+  const cachedTokens = usage.cacheRead ?? 0;
+
+  const cacheSavingsUsd = calculateCacheSavings(
+    modelId,
+    cachedTokens,
+    registry,
+  );
+
+  let stopped = false;
+
+  inTransaction(database, () => {
+    database.prepare(`
+      UPDATE sessions
+      SET cost_usd = cost_usd + ?,
+          updated_at = ${NOW}
+      WHERE id = ?
+    `).run(derivedCostUsd, sessionId);
+
+    recordEvent(database, sessionId, "cost.recorded", {
+      phase,
+      modelId,
+      costAmount: derivedCostUsd,
+      costUsd: derivedCostUsd,
+      tokens: {
+        input: usage.input,
+        outputTokens: usage.outputTokens ?? usage.output ?? 0,
+        cacheRead: cachedTokens,
+        cacheWrite5m: usage.cacheWrite5m ?? 0,
+        cacheWrite1h: usage.cacheWrite1h ?? 0,
+      },
+      cacheHit,
+      cachedTokens,
+      costSavingsUsd: cacheSavingsUsd,
+      ...(reportedCostUsd !== undefined
+        ? { reportedCostUsd }
+        : {}),
+    });
+
+    stopped = checkAndEnforceSpendCap(
+      database,
+      sessionId,
+      budgetUsd,
+      phase,
+    );
+  });
+
+  return {
+    derivedCostUsd,
+    stopped,
+    cacheSavingsUsd,
+  };
+}
+
+// --------------------------------------------------
+// Model routing
+// --------------------------------------------------
+
+export function selectModelForPhase(
+  database: DatabaseSync,
+  sessionId: string,
+  phase: RouterPhase,
+  budgetUsd: number = DEFAULT_BUDGET_USD,
+  failedModels: string[] = [],
+  preferences?: ModelPreferences,
+): {
+  modelId: string;
+  remainingBudget: number;
+  downgraded: boolean;
+} {
+  const session = database.prepare(`
+    SELECT id, status, cost_usd
+    FROM sessions
+    WHERE id = ?
+  `).get(sessionId) as Session | undefined;
+
+  const spent = session?.cost_usd ?? 0;
+
+  const remainingBudget = Math.max(
+    0,
+    Number((budgetUsd - spent).toFixed(7)),
+  );
+
+  const normalModel = choose(
+    phase,
+    undefined,
+    budgetUsd,
+    failedModels,
+    preferences,
+  );
+
+  const selectedModel = choose(
+    phase,
+    undefined,
+    remainingBudget,
+    failedModels,
+    preferences,
+  );
+
+  const downgraded = selectedModel !== normalModel;
+
+  if (downgraded && session) {
+    recordEvent(database, sessionId, "router.downgraded", {
+      phase,
+      fromModel: normalModel,
+      toModel: selectedModel,
+      remainingBudget,
+      budgetUsd,
+    });
+  }
+
+  return {
+    modelId: selectedModel,
+    remainingBudget,
+    downgraded,
+  };
+}
+
+function resolveTaskPreferences(
+  taskModels: string,
+  defaultPreferences?: ModelPreferences,
+): ModelPreferences | undefined {
+  const parsed = JSON.parse(taskModels || "{}");
+
+  if (parsed?.modelPerPhase) {
+    return parsed as ModelPreferences;
+  }
+
+  if (parsed?.implement?.primary) {
+    return {
+      modelPerPhase: {
+        analyze: parsed.analyze ?? {
+          primary: parsed.implement.primary,
+          backups: [],
+        },
+        plan: parsed.plan ?? {
+          primary: parsed.implement.primary,
+          backups: [],
+        },
+        implement: parsed.implement,
+        review: parsed.review ?? {
+          primary: parsed.implement.primary,
+          backups: [],
+        },
+      },
+    } as ModelPreferences;
+  }
+
+  if (typeof parsed?.implement === "string") {
+    const preference = {
+      primary: parsed.implement,
+      backups: [],
+    };
+
+    return {
+      modelPerPhase: {
+        analyze: preference,
+        plan: preference,
+        implement: preference,
+        review: preference,
+      },
+    } as ModelPreferences;
+  }
+
+  const firstValue = Object.values(parsed ?? {})[0];
+
+  if (firstValue) {
+    const preference = {
+      primary: String(firstValue),
+      backups: [],
+    };
+
+    return {
+      modelPerPhase: {
+        analyze: preference,
+        plan: preference,
+        implement: preference,
+        review: preference,
+      },
+    } as ModelPreferences;
+  }
+
+  return defaultPreferences;
+}
+
+// --------------------------------------------------
+// Runner events
+// --------------------------------------------------
+
 function providerStateToDb(state: unknown): string | null {
   switch (state) {
     case "rate_limited":
       return "rate_limited";
+
     case "usage_limit":
     case "subscription_inactive":
       return "usage_limited";
+
     case "auth_expired":
       return "not_logged_in";
+
     case "down":
       return "outage";
+
     default:
       return null;
   }
@@ -165,12 +516,12 @@ function providerStateToDb(state: unknown): string | null {
 
 async function consumeRunnerEvents(
   sessionId: string,
-  stream: AsyncIterable<RunnerEvent>
+  stream: AsyncIterable<RunnerEvent>,
 ): Promise<void> {
   for await (const runnerEvent of stream) {
     if (runnerEvent.sessionId !== sessionId) {
       throw new Error(
-        `Runner event session mismatch: ${runnerEvent.sessionId}`
+        `Runner event session mismatch: ${runnerEvent.sessionId}`,
       );
     }
 
@@ -181,16 +532,18 @@ async function consumeRunnerEvents(
       sessionId.slice(0, 8),
       runnerEvent.type,
       "DB seq:",
-      dbSeq
+      dbSeq,
     );
 
+    const payload = runnerEvent.payload as Record<string, unknown>;
+
     if (runnerEvent.type === "provider.status") {
-      // Contract v0.2.0: { state, message, code?, retryAt? }.
-      // The payload has no agent, so take it from the session.
-      const payload = runnerEvent.payload;
       const state = providerStateToDb(payload.state);
+
       const session = db.prepare(`
-        SELECT agent FROM sessions WHERE id = ?
+        SELECT agent
+        FROM sessions
+        WHERE id = ?
       `).get(sessionId) as { agent: string } | undefined;
 
       if (state && session && isSupportedAgent(session.agent)) {
@@ -207,21 +560,35 @@ async function consumeRunnerEvents(
         `).run(
           session.agent,
           state,
-          typeof payload.message === "string" ? payload.message : null,
-          typeof payload.retryAt === "string" ? payload.retryAt : null
+          typeof payload.message === "string"
+            ? payload.message
+            : null,
+          typeof payload.retryAt === "string"
+            ? payload.retryAt
+            : null,
         );
       }
     }
 
     if (runnerEvent.type === "approval.requested") {
-      const changed = transitionIfAllowed(sessionId, "awaiting_approval");
-      console.log("Approval transition:", changed ? "SUCCESS" : "FAILED", sessionId);
+      const changed = transitionIfAllowed(
+        sessionId,
+        "awaiting_approval",
+      );
+
+      console.log(
+        "Approval transition:",
+        changed ? "SUCCESS" : "FAILED",
+        sessionId,
+      );
     }
 
     if (runnerEvent.type === "task.failed") {
-      const reason = typeof runnerEvent.payload.reason === "string"
-        ? runnerEvent.payload.reason
-        : "Runner failed";
+      const reason =
+        typeof payload.reason === "string"
+          ? payload.reason
+          : "Runner failed";
+
       transitionIfAllowed(sessionId, "failed", reason);
     }
 
@@ -230,16 +597,21 @@ async function consumeRunnerEvents(
     }
 
     if (runnerEvent.type === "task.finished") {
-      // The runner emits approval.requested after task.finished.
-      // Keep the session running until the approval event arrives.
-      console.log("Runner finished work; waiting for approval:", sessionId);
+      console.log(
+        "Runner finished work; waiting for approval:",
+        sessionId,
+      );
     }
   }
 }
 
+// --------------------------------------------------
+// Runner execution
+// --------------------------------------------------
+
 async function runSession(
   sessionId: string,
-  resume = false
+  resume = false,
 ): Promise<void> {
   if (activeRuns.has(sessionId)) {
     console.log("Session already running:", sessionId);
@@ -268,8 +640,16 @@ async function runSession(
   }
 }
 
-function claimTasks(): void {
-  const tasks = db.prepare(`
+// --------------------------------------------------
+// Task claiming and model selection
+// --------------------------------------------------
+
+export function claimTasks(
+  database: DatabaseSync,
+  defaultPreferences?: ModelPreferences,
+  budgetUsd: number = DEFAULT_BUDGET_USD,
+): void {
+  const tasks = database.prepare(`
     SELECT t.id, t.project_id, t.agent, t.models
     FROM tasks t
     WHERE NOT EXISTS (
@@ -300,129 +680,170 @@ function claimTasks(): void {
           retryAt = activeLimit.retry_at;
         } else {
           const provider = checkProvider(task.agent);
+
           providerState = provider.state;
           providerReason = provider.reason;
           retryAt = provider.retry_at;
         }
       }
 
-      const claimedSessionId = inTransaction(db, (): string | null => {
-        if (isSupportedAgent(task.agent) && !fakeMode) {
-          db.prepare(`
-            INSERT INTO provider_status (
-              agent, state, reason, retry_at, checked_at
-            )
-            VALUES (
-              ?, ?, ?, ?,
-              strftime('%Y-%m-%dT%H:%M:%fZ','now')
-            )
-            ON CONFLICT(agent) DO UPDATE SET
-              state = excluded.state,
-              reason = excluded.reason,
-              retry_at = excluded.retry_at,
-              checked_at = excluded.checked_at
-          `).run(
-            task.agent,
-            providerState,
-            providerReason,
-            retryAt
-          );
-        }
+      let modelsByPhase: Record<string, string> = {};
+      let selectedModel = "unspecified";
 
-        const models = JSON.parse(task.models || "{}") as
-          Record<string, unknown>;
+      try {
+        const preferences = resolveTaskPreferences(
+          task.models,
+          defaultPreferences,
+        );
 
-        const model =
-          models.implement ??
-          Object.values(models)[0] ??
-          ""; // empty means unset (sessions.model is NOT NULL)
+        modelsByPhase = routeAllPhases(
+          preferences,
+          budgetUsd,
+        );
 
-        const sessionId = randomUUID();
-
-        const result = db.prepare(`
-          INSERT OR IGNORE INTO sessions (
-            id, task_id, project_id, agent, model, status
-          )
-          VALUES (?, ?, ?, ?, ?, 'queued')
-        `).run(
-          sessionId,
+        selectedModel =
+          modelsByPhase.implement || "unspecified";
+      } catch (error) {
+        console.error(
+          "Model preference parsing failed:",
           task.id,
-          task.project_id,
-          task.agent,
-          String(model)
+          error,
         );
+      }
 
-        if (result.changes !== 1) {
-          return null;
-        }
+      const claimedSessionId = inTransaction(
+        database,
+        (): string | null => {
+          if (isSupportedAgent(task.agent) && !fakeMode) {
+            database.prepare(`
+              INSERT INTO provider_status (
+                agent, state, reason, retry_at, checked_at
+              )
+              VALUES (?, ?, ?, ?, ${NOW})
+              ON CONFLICT(agent) DO UPDATE SET
+                state = excluded.state,
+                reason = excluded.reason,
+                retry_at = excluded.retry_at,
+                checked_at = excluded.checked_at
+            `).run(
+              task.agent,
+              providerState,
+              providerReason,
+              retryAt,
+            );
+          }
 
-        event(sessionId, "task.claimed", {
-          taskId: task.id,
-        });
+          const sessionId = randomUUID();
 
-        console.log(
-          "Claimed task:",
-          task.id.slice(0, 8)
-        );
+          const result = database.prepare(`
+            INSERT OR IGNORE INTO sessions (
+              id,
+              task_id,
+              project_id,
+              agent,
+              model,
+              status,
+              cost_usd
+            )
+            VALUES (?, ?, ?, ?, ?, 'queued', 0)
+          `).run(
+            sessionId,
+            task.id,
+            task.project_id,
+            task.agent,
+            selectedModel,
+          );
 
-        if (providerState !== "ok") {
-          const reason =
-            providerReason ??
-            `Provider unavailable: ${providerState}`;
+          if (result.changes !== 1) {
+            return null;
+          }
 
-          transition(sessionId, "queued", "failed", reason);
-
-          event(sessionId, "provider.preflight_refused", {
-            agent: task.agent,
-            state: providerState,
-            reason,
-            retry_at: retryAt,
+          recordEvent(database, sessionId, "task.claimed", {
+            taskId: task.id,
+            model: selectedModel,
+            modelsByPhase,
+            phases: ROUTER_PHASES,
           });
 
           console.log(
-            "Preflight refused:",
+            "Claimed task:",
             task.id.slice(0, 8),
-            reason
+            "with model:",
+            selectedModel,
+            "phases:",
+            modelsByPhase,
           );
 
-          return null;
-        }
+          if (providerState !== "ok") {
+            const reason =
+              providerReason ??
+              `Provider unavailable: ${providerState}`;
 
-        event(sessionId, "provider.preflight_passed", {
-          agent: task.agent,
-          state: providerState,
-        });
+            transitionSession(
+              database,
+              sessionId,
+              "queued",
+              "failed",
+              reason,
+            );
 
-        console.log(
-          "Preflight passed:",
-          task.id.slice(0, 8)
-        );
+            recordEvent(
+              database,
+              sessionId,
+              "provider.preflight_refused",
+              {
+                agent: task.agent,
+                state: providerState,
+                reason,
+                retry_at: retryAt,
+              },
+            );
 
-        // Part of the claim: a crash must not leave a claimed session in
-        // "queued", because nothing would ever pick it up again.
-        transition(sessionId, "queued", "running");
+            return null;
+          }
 
-        return sessionId;
-      });
+          recordEvent(
+            database,
+            sessionId,
+            "provider.preflight_passed",
+            {
+              agent: task.agent,
+              state: providerState,
+            },
+          );
+
+          transitionSession(
+            database,
+            sessionId,
+            "queued",
+            "running",
+          );
+
+          return sessionId;
+        },
+      );
 
       if (claimedSessionId) {
-        // Start the runner only after the transaction has committed.
         void runSession(claimedSessionId);
       }
     } catch (error) {
       console.error(
         "Failed to claim task:",
         task.id,
-        error
+        error,
       );
     }
   }
 }
 
+// --------------------------------------------------
+// Commands
+// --------------------------------------------------
+
 function saveCommandReceipt(
   commandId: string,
   outcome: "done" | "refused",
-  reason: string | null
+  reason: string | null,
 ): void {
   db.prepare(`
     INSERT OR IGNORE INTO command_receipts (
@@ -432,8 +853,11 @@ function saveCommandReceipt(
   `).run(commandId, outcome, reason);
 }
 
-async function processCommands(): Promise<void> {
-  const commands = db.prepare(`
+export async function processCommands(
+  database: DatabaseSync,
+  budgetUsd: number = DEFAULT_BUDGET_USD,
+): Promise<void> {
+  const commands = database.prepare(`
     SELECT c.id, c.session_id, c.kind
     FROM commands c
     WHERE NOT EXISTS (
@@ -452,12 +876,40 @@ async function processCommands(): Promise<void> {
       if (!command.session_id) {
         reason = "Session not found or missing";
       } else {
-        const session = getSession(command.session_id);
+        const session = database.prepare(`
+          SELECT id, status, cost_usd
+          FROM sessions
+          WHERE id = ?
+        `).get(command.session_id) as Session | undefined;
 
         if (!session) {
           reason = "Session not found";
         } else {
           switch (command.kind) {
+            case "start": {
+              if (!canTransition(session.status, "running")) {
+                reason = `Cannot start from ${session.status}`;
+                break;
+              }
+
+              if (session.cost_usd >= budgetUsd) {
+                reason =
+                  `budget $${budgetUsd.toFixed(2)} reached at implement`;
+                break;
+              }
+
+              transitionSession(
+                database,
+                session.id,
+                session.status,
+                "running",
+              );
+
+              void runSession(session.id);
+              outcome = "done";
+              break;
+            }
+
             case "stop": {
               if (session.status !== "running") {
                 reason = `Cannot stop from ${session.status}`;
@@ -465,7 +917,14 @@ async function processCommands(): Promise<void> {
               }
 
               await runner.stop(session.id);
-              transitionIfAllowed(session.id, "stopped");
+
+              transitionSession(
+                database,
+                session.id,
+                "running",
+                "stopped",
+              );
+
               outcome = "done";
               break;
             }
@@ -476,12 +935,24 @@ async function processCommands(): Promise<void> {
                 break;
               }
 
+              if (session.cost_usd >= budgetUsd) {
+                reason =
+                  `budget $${budgetUsd.toFixed(2)} reached at implement`;
+                break;
+              }
+
               if (activeRuns.has(session.id)) {
                 reason = "Runner is still active";
                 break;
               }
 
-              transition(session.id, "stopped", "running");
+              transitionSession(
+                database,
+                session.id,
+                "stopped",
+                "running",
+              );
+
               void runSession(session.id, true);
               outcome = "done";
               break;
@@ -489,27 +960,27 @@ async function processCommands(): Promise<void> {
 
             case "approve": {
               if (!canTransition(session.status, "approved")) {
-                reason =
-                  `Cannot approve from ${session.status}`;
+                reason = `Cannot approve from ${session.status}`;
                 break;
               }
 
               const result = await runner.approve(
                 session.id,
-                ""
+                "",
               );
 
-              db.prepare(`
+              database.prepare(`
                 UPDATE sessions
                 SET branch = ?,
                     updated_at = ${NOW}
                 WHERE id = ?
               `).run(result.branch, session.id);
 
-              transition(
+              transitionSession(
+                database,
                 session.id,
                 session.status,
-                "approved"
+                "approved",
               );
 
               outcome = "done";
@@ -518,17 +989,17 @@ async function processCommands(): Promise<void> {
 
             case "reject": {
               if (!canTransition(session.status, "rejected")) {
-                reason =
-                  `Cannot reject from ${session.status}`;
+                reason = `Cannot reject from ${session.status}`;
                 break;
               }
 
               await runner.reject(session.id);
 
-              transition(
+              transitionSession(
+                database,
                 session.id,
                 session.status,
-                "rejected"
+                "rejected",
               );
 
               outcome = "done";
@@ -536,8 +1007,7 @@ async function processCommands(): Promise<void> {
             }
 
             default:
-              reason =
-                `Unsupported command: ${command.kind}`;
+              reason = `Unsupported command: ${command.kind}`;
           }
         }
       }
@@ -550,7 +1020,7 @@ async function processCommands(): Promise<void> {
       console.error(
         "Command failed:",
         command.kind,
-        error
+        error,
       );
     }
 
@@ -560,30 +1030,39 @@ async function processCommands(): Promise<void> {
       "Command:",
       command.kind,
       outcome,
-      reason ?? ""
+      reason ?? "",
     );
   }
 }
 
-// The runner finished this button before the restart. Close the command that
-// is still waiting, or it would run again and be recorded as refused.
+// --------------------------------------------------
+// Recovery
+// --------------------------------------------------
+
 function closeFinishedCommands(
   sessionId: string,
-  kind: "approve" | "reject"
+  kind: "approve" | "reject",
 ): void {
   db.prepare(`
-    INSERT OR IGNORE INTO command_receipts (command_id, outcome, reason)
+    INSERT OR IGNORE INTO command_receipts (
+      command_id, outcome, reason
+    )
     SELECT c.id, 'done', 'Finished before the daemon restarted'
     FROM commands c
     WHERE c.session_id = ?
       AND c.kind = ?
       AND NOT EXISTS (
-        SELECT 1 FROM command_receipts r WHERE r.command_id = c.id
+        SELECT 1
+        FROM command_receipts r
+        WHERE r.command_id = c.id
       )
   `).run(sessionId, kind);
 }
 
-function applyRecovery(session: Session, action: RecoveryAction): void {
+function applyRecovery(
+  session: Session,
+  action: RecoveryAction,
+): void {
   if (action.kind === "unchanged") return;
 
   if (action.kind === "warn") {
@@ -591,14 +1070,21 @@ function applyRecovery(session: Session, action: RecoveryAction): void {
     return;
   }
 
-  // Status, history and receipts are saved together, or not at all.
   inTransaction(db, () => {
-    transition(session.id, session.status, action.to, action.reason);
+    transition(
+      session.id,
+      session.status,
+      action.to,
+      action.reason,
+    );
 
-    if (action.to === "approved" || action.to === "rejected") {
+    if (
+      action.to === "approved" ||
+      action.to === "rejected"
+    ) {
       closeFinishedCommands(
         session.id,
-        action.to === "approved" ? "approve" : "reject"
+        action.to === "approved" ? "approve" : "reject",
       );
     }
   });
@@ -606,84 +1092,121 @@ function applyRecovery(session: Session, action: RecoveryAction): void {
   console.log(
     "Recovered session:",
     session.id,
-    `${session.status} -> ${action.to}`
+    `${session.status} -> ${action.to}`,
   );
 }
 
-// After a restart the database may be behind. The runner keeps its own record
-// of each session, so ask it before changing anything. If we are stopped half
-// way, running this again reaches the same result.
-async function recoverSessions(): Promise<void> {
+export async function recoverSessions(
+  database: DatabaseSync = db,
+): Promise<void> {
   if (realRunner) {
-    // keep: an interrupted run becomes "stopped" and keeps its private copy,
-    // so it can be resumed. Without keep, that copy is deleted.
-    const report = await realRunner.recover({ keep: () => true });
+    const report = await realRunner.recover({
+      keep: () => true,
+    });
 
     for (const problem of report.cleanupErrors) {
       console.error(
         "Runner could not clean up:",
         problem.sessionId,
-        problem.reason
+        problem.reason,
       );
     }
   }
 
-  const sessions = db.prepare(`
-    SELECT id, status
+  const sessions = database.prepare(`
+    SELECT id, status, cost_usd
     FROM sessions
-    WHERE status IN ('running', 'stopped', 'awaiting_approval')
+    WHERE status IN (
+      'running',
+      'stopped',
+      'awaiting_approval'
+    )
   `).all() as Session[];
 
   for (const session of sessions) {
-    // The fake runner saves nothing, so only its running sessions are lost.
-    if (!realRunner && session.status !== "running") continue;
+    if (!realRunner && session.status !== "running") {
+      continue;
+    }
 
     applyRecovery(
       session,
-      decideRecovery(session.status, realRunner?.status(session.id))
+      decideRecovery(
+        session.status,
+        realRunner?.status(session.id),
+      ),
     );
+  }
+}
+
+// --------------------------------------------------
+// Main watcher loop
+// --------------------------------------------------
+
+export async function runWatcherLoop(
+  database: DatabaseSync = db,
+  defaultPreferences?: ModelPreferences,
+  budgetUsd: number = DEFAULT_BUDGET_USD,
+  intervalMs: number = 500,
+): Promise<void> {
+  console.log("CodeHands watcher starting...");
+
+  await recoverSessions(database);
+
+  console.log(
+    `Watching SQLite database every ${intervalMs}ms`,
+  );
+
+  while (true) {
+    try {
+      claimTasks(database, defaultPreferences, budgetUsd);
+      await processCommands(database, budgetUsd);
+    } catch (error) {
+      console.error("Watcher error:", error);
+    }
+
+    await new Promise<void>((resolvePromise) => {
+      setTimeout(resolvePromise, intervalMs);
+    });
   }
 }
 
 async function main(): Promise<void> {
   console.log("CodeHands watcher starting...");
+
   console.log(
     "Runner mode:",
-    fakeMode ? "FAKE" : "REAL"
+    fakeMode ? "FAKE" : "REAL",
   );
 
-  // Must come before anything that changes data: recovery marks running
-  // sessions as failed, and the loop claims tasks and carries out commands.
   if (!acquireDaemonLock()) {
     console.error(
-      `Another daemon is already running for ${dbPath()}. Exiting.`
+      `Another daemon is already running for ${dbPath()}. Exiting.`,
     );
+
     process.exitCode = 1;
     return;
   }
 
-  // Finishes before any task is claimed or any command is carried out. If the
-  // runner cannot recover, the daemon stops here rather than guess.
-  await recoverSessions();
+  try {
+    await recoverSessions(db);
 
-  console.log("Watching SQLite database every 500ms");
-
-  while (true) {
-    try {
-      claimTasks();
-      await processCommands();
-    } catch (error) {
-      console.error("Watcher error:", error);
-    }
-
-    await new Promise<void>(resolve =>
-      setTimeout(resolve, 500)
+    await runWatcherLoop(
+      db,
+      undefined,
+      DEFAULT_BUDGET_USD,
+      500,
     );
+  } finally {
+    db.close();
   }
 }
 
-try {
+const isEntrypoint =
+  process.argv[1] !== undefined &&
+  import.meta.url === pathToFileURL(
+    resolve(process.argv[1]),
+  ).href;
+
+if (isEntrypoint) {
   await main();
-} finally {
-  db.close();
 }
