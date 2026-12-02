@@ -129,10 +129,10 @@ The demo daemon answers `start` with `task.started`, `step.plan`, `step.implemen
 
 ### Run it
 
-You need Node 22 and a Postgres 13 or newer (for `gen_random_uuid()`), local or hosted.
+You need Node 22, pnpm 10 and a Postgres 13 or newer (for `gen_random_uuid()`), local or hosted. This repo uses pnpm only, so do not run `npm install`.
 
 ```bash
-npm install
+pnpm install
 ```
 
 Create `.env` in the repo root from `.env.example`. It is git-ignored. Put the rotated Neon connection string in `DATABASE_URL`; never commit or share the file.
@@ -150,13 +150,13 @@ DEVICE_ID=                              # filled in below
 Apply the current schema to the selected database/Neon branch before starting the API:
 
 ```bash
-npm run migrate
+pnpm run migrate
 ```
 
 Then start the API from this repository in its own terminal:
 
 ```bash
-npm run dev
+pnpm run dev
 ```
 
 For the desktop app, set `VITE_CLOUD_URL=http://localhost:3000` in the desktop repo's ignored `.env`, then restart Vite/Tauri. Check `http://localhost:3000/health` before signing in; it must return `ok: true`. The local API connects to Postgres using `DATABASE_URL`; the desktop app never connects directly to Neon. Confirm the Neon project and branch with the team before running migrations against a shared database.
